@@ -21,6 +21,7 @@ import numpy as np
 import pytest
 from hydra import compose, initialize_config_dir
 from rlinf.robotics.parts.arms.base import BaseArm
+from rlinf.robotics.parts.base import FaultLevel
 
 STEP = {"arm": {"joint_position": [0.001] * 6}}
 
@@ -86,6 +87,18 @@ def moving(pair):
     robot.disconnect()
 
 
+def test_recovery_config(pair):
+    from realman.robot import RM65Config
+
+    arm, _ = pair
+    arm.configure_fault_recovery(RM65Config(node_rank=0))
+    with pytest.raises(ValueError, match="enable_fault_recovery"):
+        arm.configure_fault_recovery(
+            RM65Config(node_rank=0, enable_fault_recovery=True)
+        )
+    assert arm.enable_fault_recovery is False
+
+
 def test_read_only_lifecycle(pair):
     arm, sdk = pair
     assert not arm.is_robot_up()
@@ -111,7 +124,10 @@ def test_read_only_lifecycle(pair):
     assert arm.is_robot_up()
     arm.wait_until_still(duration=0.2)
     # A read-only arm never moves, stops or clears controller errors.
+    with pytest.raises(ValueError, match="enable_fault_recovery"):
+        arm.configure_fault_recovery(enable_fault_recovery=True)
     assert arm.enable_fault_recovery is False
+    assert arm.diagnose().healthy
     assert arm.action_features == {}
     for call in (
         lambda: arm.send_action({}),
@@ -145,6 +161,10 @@ def test_read_only_lifecycle(pair):
         ("pose", [np.inf] * 6, ValueError),
         ("err", None, RuntimeError),
         ("err", {}, RuntimeError),
+        ("err", {"err_len": 0, "err": None}, RuntimeError),
+        ("err", {"err_len": 1, "err": 0}, RuntimeError),
+        ("err", {"err_len": 1, "err": "0"}, RuntimeError),
+        ("err", {"err_len": 1, "err": []}, RuntimeError),
         ("err", {"err_len": 1, "err": ["4097"]}, RuntimeError),
     ],
 )
@@ -197,6 +217,12 @@ def test_wrong_device_closes_connection(pair, info, sdk_dof, error):
         {"address": "???"},
         {"address": "::1"},
         {"address": None},
+        {"address": True},
+        {"address": 1234},
+        {"port": 0},
+        {"port": 65536},
+        {"port": True},
+        {"port": "8080"},
         {"allow_motion": "false"},
         {"max_step_deg": 0},
         {"max_step_deg": 1.01},
@@ -417,6 +443,8 @@ def test_failed_move_stops_and_latches(moving, monkeypatch, reply, error, messag
     robot.connect()
     arm.clear_errors()
     assert not arm.is_robot_up()
+    health = arm.diagnose()
+    assert not health.healthy and health.level == FaultLevel.UNRECOVERABLE_FAULT
     with pytest.raises(RuntimeError, match="unresolved"):
         robot.send_action(STEP)
     sdk.rm_movej.assert_called_once()

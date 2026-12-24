@@ -4,7 +4,7 @@
 
 ## Overview
 
-This project provides a joint position control driver for the RealMan RM65 six-axis arm in RLinf. The Reach example trains an MLP policy with SAC on a mock RM65 arm and evaluates it on the real RM65 arm: starting from the zero pose, the RM65 arm moves its end flange within 5 mm of a target point in at most 100 steps.
+This project provides a joint position control driver for the RealMan RM65 six-axis arm in RLinf. It supports a single RM65 arm with joint-position MoveJ control and no gripper or camera. The Reach example trains an MLP policy with SAC on a mock RM65 arm and evaluates it on the real RM65 arm: starting from the zero pose, the RM65 arm moves its end flange within 5 mm of a target point in at most 100 steps.
 
 | Component | Configuration |
 |---|---|
@@ -69,7 +69,7 @@ For a custom task, see `RM65ReachTask` in [task.py](realman/task.py): `_obs()` b
 | Motion permission | Evaluation on the real RM65 arm disables motion by default and requires `allow_motion=true`. |
 | Joint limits | Each target must be within the controller joint limits and within 1° of the measured angle. In the Reach example, each joint stays within ±22° of its start angle. |
 | Speed | Each step runs one blocking MoveJ at 5% of maximum speed. |
-| Start pose | The Reach example does not home the RM65 arm. It starts only when every joint is within 0.1° of `center_deg` (all zeros by default). |
+| Start pose | Reach does not home the arm. Each joint must start within 0.1° of `center_deg`. Use the same start pose in the [training](configs/rm65_mock_sac_mlp_reach.yaml) and [evaluation](configs/rm65_eval_base.yaml) configs. Both default to zero on all joints. |
 | Faults | A failed move, a tracking error above 0.1° or joint drift above 0.02° stops the RM65 arm and ends the episode. |
 | Stopping | During real-arm evaluation, Ctrl+C stops the RM65 arm: no new moves are sent, and the driver disconnects after the current step (at most 0.34°) finishes. Use the physical emergency stop in an emergency. |
 | Workspace | The driver has no obstacle model. Clear the workspace before each run. |
@@ -90,16 +90,26 @@ python -m pip install --extra-index-url https://download.pytorch.org/whl/cu130 \
 python -m pip install -e "../RLinf[embodied]" -r robots/realman/requirements.txt ../RLinf/cli
 ```
 
-If this RLinf revision is already installed, run only the last command.
+The `cu130` PyTorch wheels need NVIDIA driver 580 or later. With an older driver, pick a matching CUDA version on the [PyTorch install page](https://pytorch.org/get-started/locally/).
+
+If this RLinf revision is already installed, activate that environment and set `REPO_PATH` to the absolute path of the RLinf checkout containing `cli/`. Omit `"$REPO_PATH/cli"` below if the `rlinf` CLI is already installed.
+
+```bash
+python -m pip install -r robots/realman/requirements.txt "$REPO_PATH/cli"
+```
 
 <details>
 <summary>CPU-only host</summary>
 
-This environment supports offline tests and read-only checks; training and inference in this RLinf revision require a GPU.
+A CPU-only host can run the offline tests and read-only checks; training and inference in this RLinf revision require a GPU.
 
 ```bash
+git clone https://github.com/RLinf/RLinf.git ../RLinf
+git -C ../RLinf checkout 2596b45d517a85230add0882ef70e70509d5e0a8
+conda create -n rm65 python=3.12 pip -y
+conda activate rm65
 python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.11.0+cpu
-python -m pip install -r robots/realman/requirements.txt scipy ray==2.61.0 'hydra-core<1.4.0.dev8' \
+python -m pip install -r robots/realman/requirements.txt gymnasium scipy ray==2.61.0 'hydra-core<1.4.0.dev8' \
     einops icmplib lz4 zstandard aiohttp msgpack requests 'pydantic>=2' pybind11 \
     pytest opencv-python-headless nvidia-ml-py pillow
 ```
@@ -108,10 +118,10 @@ python -m pip install -r robots/realman/requirements.txt scipy ray==2.61.0 'hydr
 
 ### 2. Register the extension
 
-In each new terminal, after `conda activate rm65`, run:
+In each new terminal, after activating the Python environment, run:
 
 ```bash
-export REPO_PATH="$(cd ../RLinf && pwd)"
+export REPO_PATH="${REPO_PATH:-$(cd ../RLinf && pwd)}"
 export PYTHONPATH="$REPO_PATH:$PWD/robots/realman:${PYTHONPATH:-}"
 export RLINF_EXT_MODULE=realman
 ```
@@ -164,17 +174,17 @@ The run uses the same target as step 4 and writes the distance at each step to `
 
 ## Results and Troubleshooting
 
-Offline tests (no RM65 arm or GPU required):
+Run the commands below in a terminal where step 2 has been run. The offline tests need no RM65 arm or GPU:
 
 ```bash
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q robots/realman/tests
 ```
 
-The benchmark runs the trained policy and random actions on the same 100 sampled targets (seeds 300000–300099):
+The benchmark runs the trained policy and random actions on the same 100 sampled targets (seeds 300000–300099). `RM65_WEIGHTS` must point to the weights from step 3 (see step 4); without it, the benchmark is skipped:
 
 ```bash
 OMP_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 RM65_BENCHMARK_WEIGHTS="$RM65_WEIGHTS" \
-python -m pytest -qs robots/realman/tests/test_task.py::test_seeded_benchmark
+    python -m pytest -qs robots/realman/tests/test_task.py::test_seeded_benchmark
 ```
 
 | Policy | Successes |
@@ -182,7 +192,7 @@ python -m pytest -qs robots/realman/tests/test_task.py::test_seeded_benchmark
 | SAC (50 rounds, one reference run) | 95/100 |
 | Random actions | 7/100 |
 
-All episodes start from all-zero joint angles. SAC results vary between training runs; the table shows one reference run.
+All episodes start from all-zero joint angles. SAC results vary between training runs; the table shows one of them.
 
 On the real RM65-BI arm, the weights from step 3 completed two evaluation runs from all-zero joint angles. Both runs came within 5 mm of the target in 34 steps.
 
@@ -203,11 +213,13 @@ In a third run, pressing Ctrl+C at step 6 stopped the RM65 arm and ended the eva
 
 The backgrounds of both videos were edited for privacy.
 
+### Troubleshooting
+
 | Symptom | Fix |
 |---|---|
 | `Unknown robot type` or `No module named 'realman'` | Run the commands in step 2 in the current terminal. |
 | `RM65 connection failed` | Check that `ping $RM65_ADDRESS` works and that the host is on the controller subnet. |
-| `Environment variable 'RM65_WEIGHTS' not found` | Run the `export RM65_WEIGHTS=...` line from step 5 in the current terminal. |
+| `Environment variable 'RM65_WEIGHTS' not found` | Run the `export RM65_WEIGHTS=...` line from step 4 in the current terminal. |
 | `Measured start differs from center_deg` | Move every joint to within 0.1° of the start pose. |
 | pytest fails with `No module named 'lark'` | Keep `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`; a sourced ROS 2 environment adds pytest plugins. |
 | Packages from `~/.local` shadow the conda environment | Run `export PYTHONNOUSERSITE=1` before installing and running. |

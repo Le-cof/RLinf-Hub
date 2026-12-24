@@ -159,6 +159,7 @@ def test_mock_selection(monkeypatch):
         ({"horizon": 0}, "horizon"),
         ({"tolerance_m": 0.2}, "tolerance_m"),
         ({"step_deg": 0}, "step_deg"),
+        ({"joint_range_deg": 0.0001}, "joint_range_deg"),
         ({"joint_range_deg": np.inf}, "joint_range_deg"),
         ({"is_dummy": 1}, "is_dummy"),
         ({"trace_path": "relative.csv"}, "absolute"),
@@ -205,6 +206,34 @@ def test_joint_range_bounds_the_policy(mocks):
             env.step(np.array([0, 0, 0, 0, 0, 1], dtype=np.float32))
         limit = arm.config.joint_range_deg
         assert limit - 0.001 < abs(arm.q[5] - arm.center[5]) <= limit
+
+
+def test_extra_task_registration(monkeypatch):
+    register()
+    key = "RM65Extra-v0"
+    monkeypatch.setattr(task, "TASKS", {**task.TASKS, key: task.RM65ReachTask})
+    try:
+        register()
+        register()
+        assert gym.spec(key).entry_point == gym.spec(task.REAL_ID).entry_point
+        monkeypatch.setattr(gym.spec(key), "entry_point", "other:task")
+        with pytest.raises(ValueError, match=key):
+            register()
+    finally:
+        gym.registry.pop(key, None)
+
+
+def test_small_joint_range(mocks, monkeypatch):
+    original = task.flange_pose
+
+    def bounded(fk, q):
+        assert np.max(np.abs(q)) <= 1
+        return original(fk, q)
+
+    monkeypatch.setattr("realman.reach.flange_pose", bounded)
+    with make_env(joint_range_deg=1) as env:
+        env.reset(seed=42)
+        assert env.unwrapped.distance > 0.005
 
 
 def test_training_resets_sample_a_repeatable_sequence(mocks):

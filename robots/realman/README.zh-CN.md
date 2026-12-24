@@ -4,7 +4,7 @@
 
 ## 概览
 
-本项目为 RLinf 提供睿尔曼 RM65 六轴机械臂的关节位置控制驱动。Reach 示例在模拟 RM65 机械臂上用 SAC 训练 MLP 策略，再在真机上评估：RM65 机械臂从零位出发，在 100 步内将末端法兰移至目标点 5 mm 以内。
+本项目为 RLinf 提供睿尔曼 RM65 六轴机械臂的关节位置控制驱动，支持单台 RM65 机械臂的 MoveJ 关节控制，不含夹爪和相机。Reach 示例在模拟 RM65 机械臂上用 SAC 训练 MLP 策略，再在真机上评估：RM65 机械臂从零位出发，在 100 步内将末端法兰移至目标点 5 mm 以内。
 
 | 项目 | 配置 |
 |---|---|
@@ -52,7 +52,7 @@ robots/realman/
 ## 硬件与安全
 
 1. 按[睿尔曼手册](https://develop.realman-robotics.com/robot/quickUseManual/index.html)固定 RM65 机械臂，连接电源和急停，用网线连接控制器网口与 Linux 主机。
-2. 将主机有线网卡配置到控制器网段。控制器网口出厂地址为 `192.168.1.18`，以下命令将第一块有线网卡设为 `192.168.1.100/24`，并检查路由和连通性（`ip route get` 输出中的 `dev` 应为 `$IFACE`）。该地址重启后失效，提示 `File exists` 表示已配置。SDK 使用 TCP 8080 端口。
+2. 将主机有线网卡配置到控制器网段。控制器网口出厂地址为 `192.168.1.18`，以下命令将第一块有线网卡设为 `192.168.1.100/24`，并检查路由和连通性（`ip route get` 输出中的 `dev` 应为 `$IFACE`）。此配置重启后失效，提示 `File exists` 表示已配置。SDK 使用 TCP 8080 端口。
 
    ```bash
    IFACE=$(ip -br link | awk '$1 ~ /^(en|eth)/ {print $1; exit}')
@@ -61,7 +61,7 @@ robots/realman/
    ping -c 3 192.168.1.18
    ```
 
-   控制器接入 WiFi 时，地址由路由器分配，可在示教器的网络设置中查看，后文以该地址替换 `192.168.1.18`。主机需接入同一网络。
+   控制器接入 WiFi 时，地址由路由器分配，可在示教器的网络设置中查看，后文命令中的 `192.168.1.18` 均需换成此地址。主机需接入同一网络。
 3. 在浏览器中打开[示教器](https://develop.realman-robotics.com/robot/teachingPendant/armTeching/)（有线默认 `http://192.168.1.18`），在机械臂示教页面长按“零位姿态”，直至六个关节均停在 0°。Reach 示例从该姿态开始。
 
 | 项目 | 行为 |
@@ -69,7 +69,7 @@ robots/realman/
 | 运动权限 | 真机评估默认禁止运动，需显式设置 `allow_motion=true`。 |
 | 关节限位 | 每个目标角须在控制器关节限位内，且与实测角度相差不超过 1°。Reach 示例中各关节的活动范围为起始角 ±22°。 |
 | 速度 | 每步执行一次阻塞式 MoveJ，速度为最大速度的 5%。 |
-| 起始位姿 | Reach 示例不自动回位，各关节与 `center_deg`（默认全零）的偏差均在 0.1° 以内时才开始运行。 |
+| 起始位姿 | Reach 示例不自动回位。各关节与 `center_deg` 的偏差均在 0.1° 以内时才开始运行。[训练配置](configs/rm65_mock_sac_mlp_reach.yaml)和[评估配置](configs/rm65_eval_base.yaml)中的起点应一致，默认为全零。 |
 | 故障 | 运动失败、跟踪误差超过 0.1° 或关节漂移超过 0.02° 时，RM65 机械臂停止，回合结束。 |
 | 停止 | 真机评估中按 Ctrl+C 可停止 RM65 机械臂：不再下发新动作，当前一步（最多 0.34°）执行完毕后断开连接。紧急情况使用物理急停。 |
 | 工作空间 | 驱动不含障碍物模型，运行前需确认工作空间内无障碍物。 |
@@ -90,16 +90,26 @@ python -m pip install --extra-index-url https://download.pytorch.org/whl/cu130 \
 python -m pip install -e "../RLinf[embodied]" -r robots/realman/requirements.txt ../RLinf/cli
 ```
 
-已安装该版本 RLinf 时，只需执行最后一条命令。
+`cu130` 版 PyTorch 需要 580 及以上版本的 NVIDIA 驱动。驱动较旧时，按 [PyTorch 安装页](https://pytorch.org/get-started/locally/)换用与驱动匹配的 CUDA 版本。
+
+若已安装此版本的 RLinf，请激活现有环境，将 `REPO_PATH` 设为 RLinf 源码根目录的绝对路径（包含 `cli/`）。若已安装 `rlinf` 命令行工具，可省略下方的 `"$REPO_PATH/cli"`。
+
+```bash
+python -m pip install -r robots/realman/requirements.txt "$REPO_PATH/cli"
+```
 
 <details>
 <summary>仅有 CPU 的主机</summary>
 
-该环境支持离线测试和只读检查；该 RLinf 版本的训练和推理需要 GPU。
+仅有 CPU 时可以运行离线测试和只读检查；此 RLinf 版本的训练和推理需要 GPU。
 
 ```bash
+git clone https://github.com/RLinf/RLinf.git ../RLinf
+git -C ../RLinf checkout 2596b45d517a85230add0882ef70e70509d5e0a8
+conda create -n rm65 python=3.12 pip -y
+conda activate rm65
 python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.11.0+cpu
-python -m pip install -r robots/realman/requirements.txt scipy ray==2.61.0 'hydra-core<1.4.0.dev8' \
+python -m pip install -r robots/realman/requirements.txt gymnasium scipy ray==2.61.0 'hydra-core<1.4.0.dev8' \
     einops icmplib lz4 zstandard aiohttp msgpack requests 'pydantic>=2' pybind11 \
     pytest opencv-python-headless nvidia-ml-py pillow
 ```
@@ -108,10 +118,10 @@ python -m pip install -r robots/realman/requirements.txt scipy ray==2.61.0 'hydr
 
 ### 2. 注册扩展
 
-每个新终端在 `conda activate rm65` 后执行：
+每个新终端激活 Python 环境后执行：
 
 ```bash
-export REPO_PATH="$(cd ../RLinf && pwd)"
+export REPO_PATH="${REPO_PATH:-$(cd ../RLinf && pwd)}"
 export PYTHONPATH="$REPO_PATH:$PWD/robots/realman:${PYTHONPATH:-}"
 export RLINF_EXT_MODULE=realman
 ```
@@ -160,21 +170,21 @@ rlinf eval robots/realman/configs/rm65_real_eval.yaml \
     cluster.node_groups.0.hardware.configs.0.allow_motion=true
 ```
 
-该运行使用与第 4 步相同的目标，每步到目标的距离写入 `$RM65_RUN_DIR/rm65_distance.csv`。
+真机评估与第 4 步使用同一目标，每步到目标的距离写入 `$RM65_RUN_DIR/rm65_distance.csv`。
 
 ## 结果与排错
 
-离线测试（无需 RM65 机械臂和 GPU）：
+以下命令需在已执行第 2 步的终端中运行。离线测试无需 RM65 机械臂和 GPU：
 
 ```bash
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q robots/realman/tests
 ```
 
-基准测试在同一组 100 个采样目标（种子 300000–300099）上分别运行训练后的策略和随机动作：
+基准测试在同一组 100 个采样目标（种子 300000–300099）上分别运行训练后的策略和随机动作。`RM65_WEIGHTS` 需指向第 3 步的权重（见第 4 步），未设置时基准测试会被跳过：
 
 ```bash
 OMP_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 RM65_BENCHMARK_WEIGHTS="$RM65_WEIGHTS" \
-python -m pytest -qs robots/realman/tests/test_task.py::test_seeded_benchmark
+    python -m pytest -qs robots/realman/tests/test_task.py::test_seeded_benchmark
 ```
 
 | 策略 | 成功次数 |
@@ -182,7 +192,7 @@ python -m pytest -qs robots/realman/tests/test_task.py::test_seeded_benchmark
 | SAC（50 轮，一次参考训练） | 95/100 |
 | 随机动作 | 7/100 |
 
-起点为全零关节角。SAC 成绩随训练运行有波动，表中为一次参考训练的结果。
+所有回合均从全零关节角出发。每次训练得到的 SAC 成绩会有波动，表中为其中一次训练的结果。
 
 使用第 3 步训练的权重，在 RM65-BI 真机上完成了两次评估，均从全零关节角出发，在 34 步内到达目标 5 mm 以内。
 
@@ -197,19 +207,21 @@ python -m pytest -qs robots/realman/tests/test_task.py::test_seeded_benchmark
 
 ![RM65 机械臂真机完成 Reach 示例](assets/rm65-real-run.gif)
 
-第三次运行在第 6 步按下 Ctrl+C，RM65 机械臂停止运动，评估随即结束。之后的只读检查能正常连接 RM65 机械臂、读取状态并断开。下方视频为该次运行。
+第三次运行中，在第 6 步按下 Ctrl+C 后 RM65 机械臂停止运动，评估随即结束。随后的只读检查正常完成了连接、读取状态和断开。下方视频即为这次运行。
 
 ![真机评估中按 Ctrl+C 停止 RM65 机械臂](assets/rm65-real-ctrlc.gif)
 
 两段视频的背景均已做隐私处理。
 
+### 排错
+
 | 现象 | 处理 |
 |---|---|
 | `Unknown robot type` 或 `No module named 'realman'` | 在当前终端执行第 2 步的命令。 |
 | `RM65 connection failed` | 确认 `ping $RM65_ADDRESS` 可达，且主机与控制器位于同一网段。 |
-| `Environment variable 'RM65_WEIGHTS' not found` | 在当前终端执行第 5 步中的 `export RM65_WEIGHTS=...`。 |
+| `Environment variable 'RM65_WEIGHTS' not found` | 在当前终端执行第 4 步中的 `export RM65_WEIGHTS=...`。 |
 | `Measured start differs from center_deg` | 将各关节移至起始位姿 0.1° 以内。 |
 | pytest 报 `No module named 'lark'` | 保留 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`；已 source 的 ROS 2 环境会注入 pytest 插件。 |
 | `~/.local` 下的包覆盖 conda 环境 | 安装和运行前执行 `export PYTHONNOUSERSITE=1`。 |
 | `rlinf` 连接到已有的 Ray 集群 | 执行 `unset RAY_ADDRESS`。 |
-| 启动 RLinf 后 ROS 1 服务被停止 | 该 RLinf 版本加载真机任务时会停止 `roscore`、`rosmaster` 和 `rosout`，模拟 RM65 机械臂同样如此。需在未运行 ROS 1 服务的主机上使用。 |
+| 启动 RLinf 后 ROS 1 服务停止 | 此 RLinf 版本加载真机任务时会停止 `roscore`、`rosmaster` 和 `rosout`，使用模拟 RM65 机械臂时也一样。请在未运行 ROS 1 服务的主机上使用。 |

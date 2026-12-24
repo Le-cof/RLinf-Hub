@@ -35,24 +35,37 @@ def flange_pose(fk, q: np.ndarray) -> np.ndarray:
         or not np.isfinite(p).all()
         or not np.isclose(np.linalg.norm(p[3:]), 1, atol=1e-5)
     ):
-        raise ValueError("Invalid forward kinematics")
+        raise ValueError(f"Invalid forward kinematics: {p}")
     return p[[0, 1, 2, 4, 5, 6, 3]]
 
 
 def sample_goal(
-    fk, q: np.ndarray, start: np.ndarray, rng: np.random.Generator
+    fk,
+    q: np.ndarray,
+    start: np.ndarray,
+    rng: np.random.Generator,
+    joint_range_deg: float,
+    tolerance_m: float,
 ) -> np.ndarray:
     """Sample the same mixture of reachable distance ranges as in training."""
     low, high = [(15, 60), (60, 105), (105, 135), (135, 155)][
         rng.choice(4, p=[0.45, 0.2, 0.15, 0.2])
     ]
-    span = min(21, high * 0.17)
+    span = min(joint_range_deg, 21, high * 0.17)
+    # A smaller joint box may not intersect the selected distance band.
+    fallback = None
     for _ in range(512):
         goal = flange_pose(fk, q + rng.uniform(-span, span, 6))[:3]
         distance = np.linalg.norm(goal - start)
         if low <= 1000 * distance <= high:
             return goal
-    raise RuntimeError("No reachable target sampled")
+        if tolerance_m < distance <= 0.155:
+            fallback = goal
+    if fallback is not None:
+        return fallback
+    raise RuntimeError(
+        f"No sampled goal beyond {tolerance_m} m within ±{joint_range_deg} deg"
+    )
 
 
 def error_frame(delta: np.ndarray) -> np.ndarray:

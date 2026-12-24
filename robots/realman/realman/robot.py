@@ -24,6 +24,7 @@ from typing import Any
 import numpy as np
 from rlinf.robotics.discovery import RobotConfig, RobotDiscovery
 from rlinf.robotics.parts.arms.base import Arm, BaseArm
+from rlinf.robotics.parts.base import FaultLevel, HealthStatus
 from rlinf.robotics.parts.claims import DeviceClaim
 from rlinf.robotics.robot import Robot
 from rlinf.utils.logging import get_logger
@@ -66,7 +67,7 @@ def _six(values, label: str) -> np.ndarray:
         or data.dtype.kind not in "fiu"
         or not np.isfinite(data).all()
     ):
-        raise ValueError(f"Expected six finite {label}")
+        raise ValueError(f"Expected six finite {label}, got {values!r}")
     return data.astype(np.float64, copy=False)
 
 
@@ -82,6 +83,32 @@ class RM65State:
             "arm_joint_position": self.arm_joint_position,
             "tcp_pose": self.tcp_pose,
         }
+
+
+@dataclass
+class RM65Config(RobotConfig):
+    """Controller settings for a single RealMan arm."""
+
+    enable_fault_recovery: bool = False
+    """Keep disabled. A controller fault can be a collision stop."""
+
+    address: str = ""
+    """Controller IPv4 address."""
+
+    port: int = 8080
+    """Controller TCP port."""
+
+    allow_motion: bool = False
+    """Accept joint targets. The arm is read-only otherwise."""
+
+    max_step_deg: float = 1.0
+    """Largest joint change per command, relative to measured feedback."""
+
+    speed_percent: int = 5
+    """MoveJ speed as a percentage of the controller maximum."""
+
+    settle_window_s: float = 0.2
+    """Time every joint must rest at the target before a move counts as done."""
 
 
 @Arm.register("rm_api2", "realman_rm65")
@@ -106,14 +133,18 @@ class RM65Arm(BaseArm):
     def __init__(
         self,
         address: str,
-        port: int = 8080,
+        port: int = RM65Config.port,
         *,
-        allow_motion: bool = False,
-        max_step_deg: float = 1.0,
-        speed_percent: int = 5,
-        settle_window_s: float = 0.2,
+        allow_motion: bool = RM65Config.allow_motion,
+        max_step_deg: float = RM65Config.max_step_deg,
+        speed_percent: int = RM65Config.speed_percent,
+        settle_window_s: float = RM65Config.settle_window_s,
     ) -> None:
         """Validate settings without importing the SDK or opening the controller."""
+        if not isinstance(address, str):
+            raise TypeError(f"Expected an IPv4 address string, got {address!r}")
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError(f"Expected port in 1..65535, got {port!r}")
         try:
             ip = ipaddress.IPv4Address(address)
         except ValueError:
@@ -126,14 +157,18 @@ class RM65Arm(BaseArm):
         self._mock = mock_enabled()
         max_step, min_window = (360, 0) if self._mock else (1, 0.2)
         if type(max_step_deg) not in (float, int) or not 0 < max_step_deg <= max_step:
-            raise ValueError(f"Expected max_step_deg in (0, {max_step}]")
+            raise ValueError(
+                f"Expected max_step_deg in (0, {max_step}], got {max_step_deg!r}"
+            )
         if type(speed_percent) is not int or not 1 <= speed_percent <= 5:
-            raise ValueError("Expected speed_percent in 1..5")
+            raise ValueError(f"Expected speed_percent in 1..5, got {speed_percent!r}")
         if (
             type(settle_window_s) not in (float, int)
             or not min_window <= settle_window_s <= 1
         ):
-            raise ValueError(f"Expected settle_window_s in [{min_window}, 1]")
+            raise ValueError(
+                f"Expected settle_window_s in [{min_window}, 1], got {settle_window_s!r}"
+            )
         self._observed_deg: np.ndarray | None = None
         self._allow_motion = allow_motion
         self._motion_blocked = False
@@ -217,9 +252,16 @@ class RM65Arm(BaseArm):
         if not _ok(status):
             raise RuntimeError(f"RM65 state read failed ({status})")
         try:
-            codes = sample["err"]["err"]
+            error = sample["err"]
+            codes, count = error["err"], error["err_len"]
         except (KeyError, TypeError):
             raise RuntimeError("RM65 controller error status missing") from None
+        if (
+            not isinstance(codes, (list, tuple))
+            or type(count) is not int
+            or count != len(codes)
+        ):
+            raise RuntimeError(f"Invalid RM65 error status: {error!r}")
         # Some RM65 controllers report a single "0" for healthy state.
         if any(str(code) != "0" for code in codes):
             raise RuntimeError(f"RM65 controller error {codes}")
@@ -245,6 +287,25 @@ class RM65Arm(BaseArm):
         except (OSError, RuntimeError, ValueError):
             return False
         return True
+
+    def configure_fault_recovery(
+        self, config=None, *, enable_fault_recovery=None, **kwargs
+    ) -> None:
+        """Never automatically clear a possible collision stop."""
+        if enable_fault_recovery or (
+            config is not None and config.enable_fault_recovery
+        ):
+            raise ValueError("RM65 requires enable_fault_recovery=False")
+        super().configure_fault_recovery(config, enable_fault_recovery=False, **kwargs)
+
+    def diagnose(self) -> HealthStatus:
+        if self._motion_blocked and not self._stop_pending:
+            return HealthStatus(
+                healthy=False,
+                level=FaultLevel.UNRECOVERABLE_FAULT,
+                error_message="RM65 motion failed. Inspect the arm before rebuilding.",
+            )
+        return super().diagnose()
 
     def clear_errors(self) -> bool:
         """Clear controller system errors. A failed move stays latched."""
@@ -295,7 +356,7 @@ class RM65Arm(BaseArm):
         if self._device is None:
             raise ConnectionError("RM65 is disconnected")
         if set(action) != {"joint_position"}:
-            raise KeyError("Expected only joint_position")
+            raise KeyError(f"Expected only joint_position, got {list(action)}")
         degrees = self.validate_target(action["joint_position"])
         # Single-thread SDK mode uses a timeout in seconds. Never retry a move.
         self._motion_blocked = True
@@ -376,7 +437,7 @@ class RM65Arm(BaseArm):
                 f"max_step_deg={self.max_step_deg:g}"
             )
         if np.any(degrees < lower) or np.any(degrees > upper):
-            raise ValueError("Target exceeds controller travel limits")
+            raise ValueError(f"Target exceeds controller travel limits: {degrees} deg")
         return degrees
 
     def reset_joint(self, positions: Sequence[float]) -> None:
@@ -385,32 +446,6 @@ class RM65Arm(BaseArm):
 
     def reset(self) -> None:
         """Leave the joints and fault latch untouched during Robot.reset()."""
-
-
-@dataclass
-class RM65Config(RobotConfig):
-    """Controller settings for a single RealMan arm."""
-
-    enable_fault_recovery: bool = False
-    """Keep disabled. A controller fault can be a collision stop."""
-
-    address: str = ""
-    """Controller IPv4 address."""
-
-    port: int = 8080
-    """Controller TCP port."""
-
-    allow_motion: bool = False
-    """Accept joint targets. The arm is read-only otherwise."""
-
-    max_step_deg: float = 1.0
-    """Largest joint change per command, relative to measured feedback."""
-
-    speed_percent: int = 5
-    """MoveJ speed as a percentage of the controller maximum."""
-
-    settle_window_s: float = 0.2
-    """Time every joint must rest at the target before a move counts as done."""
 
 
 class RM65Robot(Robot):
@@ -423,11 +458,11 @@ class RM65Robot(Robot):
         cls,
         *,
         address: str,
-        port: int = 8080,
-        allow_motion: bool = False,
-        max_step_deg: float = 1.0,
-        speed_percent: int = 5,
-        settle_window_s: float = 0.2,
+        port: int = RM65Config.port,
+        allow_motion: bool = RM65Config.allow_motion,
+        max_step_deg: float = RM65Config.max_step_deg,
+        speed_percent: int = RM65Config.speed_percent,
+        settle_window_s: float = RM65Config.settle_window_s,
         node_rank: int | None = None,
         worker_rank: int = 0,
         env_idx: int = 0,

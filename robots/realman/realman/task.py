@@ -32,6 +32,7 @@ from rlinf.scheduler import WorkerInfo
 from .reach import error_frame, flange_pose, kinematics, sample_goal
 from .robot import RM65Config, RM65Robot, mock_enabled
 
+ROUNDING_MARGIN_DEG = 0.0001
 REAL_ID = "RealManRM65Reach-v1"
 SegmentCheck = Callable[[np.ndarray, np.ndarray], bool]
 
@@ -113,15 +114,15 @@ class ReachConfig:
         if self.goal_m is not None and not _is_finite(self.goal_m, (3,)):
             raise ValueError(f"Expected three finite goal_m, got {self.goal_m}")
         if type(self.horizon) is not int or not 1 <= self.horizon <= 100:
-            raise ValueError("Expected horizon in 1..100")
-        for name, limit in (
-            ("step_deg", 0.34),
-            ("joint_range_deg", 22),
-            ("tolerance_m", 0.005),
+            raise ValueError(f"Expected horizon in 1..100, got {self.horizon!r}")
+        for name, low, limit in (
+            ("step_deg", 0, 0.34),
+            ("joint_range_deg", ROUNDING_MARGIN_DEG, 22),
+            ("tolerance_m", 0, 0.005),
         ):
             value = getattr(self, name)
-            if type(value) not in (int, float) or not 0 < value <= limit:
-                raise ValueError(f"Expected {name} in (0, {limit}]")
+            if type(value) not in (int, float) or not low < value <= limit:
+                raise ValueError(f"Expected {name} in ({low}, {limit}], got {value!r}")
         if self.trace_path is not None and not Path(self.trace_path).is_absolute():
             raise ValueError(f"Expected an absolute trace_path, got {self.trace_path}")
 
@@ -236,11 +237,13 @@ class RM65ReachTask(gym.Env):
     def _apply(self, target: np.ndarray) -> np.ndarray:
         cfg = self.config
         # Leave room for float32 degree/radian round trips at the task boundary.
-        inner = cfg.joint_range_deg - 0.0001
+        inner = cfg.joint_range_deg - ROUNDING_MARGIN_DEG
         target = np.clip(target, self.center - inner, self.center + inner)
         start, end = np.deg2rad(self.q), np.deg2rad(target)
         if np.max(np.abs(end - start)) > np.deg2rad(cfg.step_deg + 1e-6):
-            raise RuntimeError("Segment rejected")
+            raise RuntimeError(
+                f"Segment rejected: joint change {target - self.q} deg exceeds {cfg.step_deg}"
+            )
         if self._check is not None and self._check(start, end.copy()) is not True:
             raise RuntimeError("Segment rejected by segment_check")
         drift = self._read() - self.q
@@ -258,7 +261,9 @@ class RM65ReachTask(gym.Env):
             np.max(np.abs(measured - target)) > 0.1
             or np.max(np.abs(measured - self.center)) > cfg.joint_range_deg
         ):
-            raise RuntimeError("Measured joints outside tracking bounds")
+            raise RuntimeError(
+                f"Measured joints outside tracking bounds: {measured} deg, target {target} deg"
+            )
         return measured
 
     def _obs(self) -> dict:
@@ -322,8 +327,10 @@ class RM65ReachTask(gym.Env):
     def reset(self, *, seed=None, options=None):
         """Start an episode. On hardware, the arm must already rest at center_deg."""
         cfg = self.config
-        if self._stop.is_set() or options:
-            raise RuntimeError("Reach was stopped or received unsupported options")
+        if self._stop.is_set():
+            raise RuntimeError("Reach was stopped")
+        if options:
+            raise ValueError(f"Unsupported reset options: {options!r}")
         try:
             if not self._started:
                 if seed is None:
@@ -349,7 +356,14 @@ class RM65ReachTask(gym.Env):
                 )
             self.pose = flange_pose(self.fk, self.q)
             self.goal = (
-                sample_goal(self.fk, self.q, self.pose[:3], self.np_random)
+                sample_goal(
+                    self.fk,
+                    self.q,
+                    self.pose[:3],
+                    self.np_random,
+                    cfg.joint_range_deg - ROUNDING_MARGIN_DEG,
+                    cfg.tolerance_m,
+                )
                 if self.fixed_goal is None
                 else self.fixed_goal.copy()
             )
@@ -379,8 +393,10 @@ TASKS = {REAL_ID: RM65ReachTask}
 
 def register_reach() -> None:
     """Register the task with RLinf's real-world factory once per process."""
-    if REAL_ID in gym.registry:
-        if gym.spec(REAL_ID).entry_point != f"{__name__}:create_RM65ReachTask":
-            raise ValueError(f"Conflicting Gymnasium registration for {REAL_ID}")
-        return
-    register_tasks(__name__, globals(), TASKS)
+    missing = {}
+    for env_id, cls in TASKS.items():
+        if env_id not in gym.registry:
+            missing[env_id] = cls
+        elif gym.spec(env_id).entry_point != f"{__name__}:create_{cls.__name__}":
+            raise ValueError(f"Conflicting Gymnasium registration for {env_id}")
+    register_tasks(__name__, globals(), missing)

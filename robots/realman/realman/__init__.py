@@ -14,13 +14,20 @@
 
 """RLinf extension for the six-axis RealMan RM65."""
 
-from .robot import RM65Arm as RM65Arm
-from .robot import register_robot
-
 
 def register() -> None:
     """Register the arm, robot and Gymnasium task in the current process."""
+    from .robot import register_robot
     from .task import register_reach
 
     register_robot()
     register_reach()
+
+
+def __getattr__(name: str):
+    """Keep the public arm import lazy until the driver is requested."""
+    if name == "RM65Arm":
+        from .robot import RM65Arm
+
+        return RM65Arm
+    raise AttributeError(name)
